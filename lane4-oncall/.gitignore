@@ -1,0 +1,25 @@
+# 자격증명
+.env
+
+# 감사 로그 (PII 포함 가능)
+logs/dm/*
+logs/queries/*
+logs/claude/*
+logs/diffs/*
+!logs/**/.gitkeep
+
+# 회사 레포 심볼릭 링크/clone
+repos/*
+!repos/.gitkeep
+
+# Python
+__pycache__/
+*.pyc
+*.pyo
+.venv/
+venv/
+.pytest_cache/
+
+# macOS / IDE
+.DS_Store
+.idea/
