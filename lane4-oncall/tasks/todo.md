@@ -151,10 +151,108 @@
 
 ---
 
-## Phase 3 이후 (개요만)
+## Phase 3 — 쿼리 카탈로그 (현재 작업 범위)
 
-- **Phase 3** — `db_runner.py` + 초기 쿼리 카탈로그 5~6개, PII 마스킹/LIMIT/TIMEOUT 강제, 감사 로그. runner 의 `--allowedTools` 에 `Bash(python3 db_runner.py:*)` 추가.
-- **Phase 4** — runner 결과 파싱 → diff 요약 포맷으로 DM 회신.
+**완료 기준 (SPEC §10):** `python3 db_runner.py run trips_by_id --param trip_id=xxx` 동작, PII 마스킹된 결과 JSON 출력. runner 의 `--allowedTools` 에 `Bash(python3 db_runner.py:*)` 화이트리스트 추가.
+
+**핵심 결정/가정:**
+- DB 스키마는 아직 실제 prod 와 검증 불가 → SPEC §9 의 예시 컬럼(`trips`, `settlements`, `drivers`) 기반으로 plausible 한 SQL 작성. 실 prod 적용 시 Jiny 가 컬럼명 보정.
+- PII 마스킹 dispatch: `pii_columns` 메타데이터 컬럼명의 접미사로 타입 추론 (`*_phone` → phone, `*_email` → email, `*_name` → name, 그 외 → 일반 마스킹).
+- LIMIT 강제: 정규식으로 끝부분 `LIMIT N` 탐지하여 `min(N, QUERY_MAX_ROWS)` 로 치환, 없으면 append.
+- TIMEOUT 강제: 연결 후 `SET SESSION MAX_EXECUTION_TIME = QUERY_TIMEOUT_SECONDS * 1000` 선실행.
+- `list` / `describe` 는 DB 미접속 동작. `run` 만 실 DB 필요.
+- DB 연결은 매 `run` 호출마다 새로 (PoC).
+- 감사 로그 `logs/queries/{ts}-{query_name}.json` 에 메타만 기록. **행 데이터(=PII 가능) 미기록**.
+
+### Task 3.1: 쿼리 카탈로그 메타 포맷 + 초기 6종
+**Files:**
+- Create: `queries/README.md`
+- Create: `queries/trips_recent.sql`
+- Create: `queries/trips_by_id.sql`
+- Create: `queries/trips_failed_recent.sql`
+- Create: `queries/settlements_pending.sql`
+- Create: `queries/drivers_active.sql`
+- Create: `queries/payment_failures_recent.sql`
+
+- [ ] `queries/README.md` — 메타데이터 포맷, 작성 규칙, Jiny 만 추가 가능 명시.
+- [ ] 각 .sql 상단 메타 주석:
+  ```
+  -- name: <ascii_lowercase>
+  -- description: <한 줄>
+  -- params: name (type, default V|required), ...
+  -- pii_columns: col1, col2 (없으면 "(none)")
+  ```
+- [ ] 본문은 `:param_name` placeholder. db_runner 가 `%(name)s` 로 변환.
+- [ ] 6종 모두 prepared statement, WHERE 조건, LIMIT 명시.
+
+### Task 3.2: db_runner.py 구현
+**Files:**
+- Create: `db_runner.py`
+
+- [ ] CLI: `list` / `describe <name>` / `run <name> [--param k=v ...]`
+- [ ] `queries/*.sql` 메타 파싱.
+- [ ] `run`:
+  - 파라미터 검증 (required 누락 거부, int/string 캐스팅)
+  - LIMIT 자동 부착/축소
+  - mysql.connector 로 read-only 접속, `SET SESSION MAX_EXECUTION_TIME` 적용
+  - prepared statement 실행
+  - PII 마스킹 (컬럼명 접미사 dispatch)
+  - JSON stdout `{ok, query, params, row_count, duration_ms, columns, rows}`
+- [ ] `list` → 메타 JSON 배열 (DB 미접속).
+- [ ] `describe <name>` → 단일 메타 + sql 본문 (DB 미접속).
+- [ ] `logs/queries/` 감사 로그(메타만).
+- [ ] 카탈로그 외 호출 거부, 외부 SQL 인터페이스 미노출.
+
+### Task 3.3: PII 마스킹 단위 검증
+- [ ] phone: `010-1234-5678` → `010-****-5678`
+- [ ] email: `jiny@lane4.ai` → `j***@lane4.ai`
+- [ ] name: `김지영` → `김**`, `John Doe` → `J***`
+- [ ] None / 빈 문자열은 그대로
+
+### Task 3.4: runner.py 도구 정책 — 전체 개방 (Jiny 결정)
+**Files:**
+- Modify: `runner.py`
+- Modify: `CLAUDE.md` (Runtime Rules 강화)
+- Modify: `prompts/runner_prompt.txt` (가드 문구 강화)
+
+**결정:** 화이트리스트 방식 폐기. 노트북에 설치된 모든 도구·MCP·스킬 사용 가능
+하도록 개방. 안전은 prompt 레벨(CLAUDE.md Runtime Rules) 에 위임.
+
+**근거:** 대부분의 MCP/스킬이 read-only 성격. 코드 수정도 git 금지 가드로
+사람이 검토·커밋하는 흐름이 유지됨. 카탈로그 부족 시 `lane4-mysql` MCP SELECT
+fallback, `lane4-issue`/`lane4-firebase` 등 Lane4 도메인 스킬 활용 가능.
+
+**위험 / 보완:**
+- `lane4-mysql` MCP 가 INSERT/UPDATE/DELETE 가능 → CLAUDE.md 에서 명시 금지
+- `mcp__plugin_vercel_*` 배포 가능 → 명시 금지
+- `mcp__playwright__browser_run_code_unsafe` 등 prod 사이트 자동조작 가능 → 명시 금지
+- `lane4-redis` SET/DEL → 명시 금지
+- DB 카탈로그 우선 원칙 유지 (PII 마스킹·감사 로그가 자동 적용되므로)
+
+- [x] `--allowedTools` 제거, `--dangerously-skip-permissions` 추가.
+- [x] runner.py docstring 갱신.
+- [x] CLAUDE.md Runtime Rules 의 "운영 원칙" 을 "쓰기·외부 영향 금지" 중심으로 재작성.
+- [x] prompt template 에 위험 도구별 금지 문구 추가.
+
+### Task 3.5: 검증 (Jiny 작업)
+- [ ] DBA 에 read-only 계정(`claude_readonly`) 발급 요청 (SPEC §8).
+- [ ] `.env` 에 `DB_RO_*` 채움.
+- [ ] `python3 db_runner.py list` → 6종 메타 JSON.
+- [ ] `python3 db_runner.py describe trips_by_id` → 단일 메타 + SQL.
+- [ ] `python3 db_runner.py run trips_by_id --param trip_id=<실데이터>` → 마스킹 JSON.
+- [ ] `logs/queries/` 감사 로그 생성, 행 데이터 미포함 확인.
+- [ ] 카탈로그 외 쿼리 호출 거부.
+- [ ] read-only 계정 INSERT/UPDATE/DELETE 거부 확인.
+
+### Task 3.6: watcher 통합 검증
+- [ ] self-DM "trips_by_id 쿼리로 trip ID xxx 조회해줘" → Claude 가 db_runner 호출 → 마스킹 결과 회신.
+- [ ] Claude 가 임의 SQL/`mysql -e` 시도 시 차단 확인.
+
+---
+
+## Phase 4 이후 (개요만)
+
+- **Phase 4** — runner 결과 파싱 → diff 요약 포맷으로 DM 회신 (코드 수정 시나리오).
 - **Phase 5** — 통합 시나리오 (정산 누락 분석) + 보안 체크리스트 (SPEC §11) 전체 통과.
 
 ---
