@@ -2,13 +2,20 @@
 {user_message}
 
 [작업 지침]
-- 먼저 CLAUDE.md 의 Runtime Rules 섹션을 읽고 운영 원칙을 따른다.
-- DB 조회가 필요하면 queries/ 폴더의 카탈로그에서만 선택한다.
-  카탈로그에 적합한 쿼리가 없으면 "추가 카탈로그 필요" 라고 보고하고 종료한다.
-- 코드 수정은 repos/ 하위에서만 한다.
-- 절대 git 명령(commit, push, status 포함) 을 실행하지 않는다.
-- prod 시스템에 직접 접근하지 않는다(SSH, kubectl, curl prod URL 등).
-- 종료 시 다음 포맷으로 마무리한다:
+- 먼저 CLAUDE.md 의 Runtime Rules 섹션을 끝까지 읽고 그대로 따른다.
+- 모든 도구·MCP·스킬이 열려있지만 안전 가드가 없다. Runtime Rules 의
+  운영 원칙 1 (쓰기·외부 영향 금지) 을 절대 어기지 않는다:
+  * DB 는 SELECT 만. lane4-mysql MCP 의 INSERT/UPDATE/DELETE/DDL 금지
+  * Redis / Firebase / Vercel / Sentry 등 외부 시스템 쓰기 금지
+  * git 명령 일체 금지 (commit, push, status 포함)
+  * prod URL POST·Playwright 자동 조작·SSH·kubectl 금지
+- DB 조회는 db_runner 카탈로그 우선:
+  1) `python3 db_runner.py list` 로 카탈로그 확인
+  2) 적합한 쿼리 있으면 `python3 db_runner.py run <name> --param k=v ...`
+  3) 카탈로그에 없을 때만 lane4-mysql MCP 의 SELECT 사용. 직접 SQL 작성 시
+     LIMIT 명시, PII 컬럼은 회신 시 마스킹
+- 코드 수정은 작업 대상 레포 안에서만 한다 (기본 repos/ 하위).
+- 종료 시 다음 포맷으로 마무리:
 
 ## 진단
 (원인 분석 3-5줄. 단순 조회/요약 요청이면 요약 본문)

@@ -3,8 +3,15 @@
 watcher.py 가 DM 텍스트와 request_id 를 넘기면 `claude -p` 로 한 번 실행하고
 JSON 출력에서 최종 응답(`result`) 을 추출하여 반환한다.
 
-Phase 2 한정: `--allowedTools` 에 Bash 미포함 (db_runner.py 가 아직 없음).
-Phase 3 에서 `Bash(python3 db_runner.py:*)` 추가 예정.
+도구 정책 (Jiny 결정):
+- 화이트리스트 미지정 → 노트북에 설치된 모든 도구·MCP·스킬 사용 가능
+  (lane4-mysql / lane4-redis / lane4-es / lane4-firebase / context7 / serena 등).
+- `--dangerously-skip-permissions` 로 헤드리스 자동 승인 (대화형 프롬프트 없음).
+- 안전 가드는 prompt 레벨(CLAUDE.md Runtime Rules) 에 위임:
+  * git 일체 금지 (commit/push/checkout/status 등)
+  * DB 는 SELECT 만 (INSERT/UPDATE/DELETE/DROP 금지). 가능하면 db_runner 카탈로그 우선
+  * Vercel 배포·Firebase/Redis 쓰기·SSH·prod URL POST 등 외부 시스템 쓰기 금지
+  * 코드 수정은 repos/ 하위만, 커밋은 사람이
 """
 
 from __future__ import annotations
@@ -20,7 +27,6 @@ ROOT = Path(__file__).resolve().parent
 PROMPT_TEMPLATE = ROOT / "prompts" / "runner_prompt.txt"
 CLAUDE_LOG_DIR = ROOT / "logs" / "claude"
 
-ALLOWED_TOOLS_PHASE2 = "Read,Edit,Write,Grep,Glob"
 MAX_TURNS = "20"
 DEFAULT_TIMEOUT_SECONDS = 600
 
@@ -112,7 +118,7 @@ def run(
     cmd = [
         claude_bin,
         "-p", prompt,
-        "--allowedTools", ALLOWED_TOOLS_PHASE2,
+        "--dangerously-skip-permissions",
         "--output-format", "json",
         "--max-turns", MAX_TURNS,
     ]
