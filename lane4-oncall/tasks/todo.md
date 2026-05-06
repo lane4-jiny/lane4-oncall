@@ -74,10 +74,86 @@
 
 ---
 
-## Phase 2 이후 (개요만, 상세 계획은 Phase 1 검증 후 작성)
+## Phase 2 — Claude Code 헤드리스 연결 (현재 작업 범위)
 
-- **Phase 2** — `runner.py` + `CLAUDE.md` 작성, watcher → runner 연결, README 요약 시나리오 검증.
-- **Phase 3** — `db_runner.py` + 초기 쿼리 카탈로그 5~6개, PII 마스킹/LIMIT/TIMEOUT 강제, 감사 로그.
+**완료 기준:** 휴대폰에서 봇에게 "repos/dispatch-api/README.md 요약해줘" DM → Claude 가 README 읽고 요약을 DM 으로 회신.
+
+**핵심 결정:**
+- 기존 CLAUDE.md (개발 워크플로우 규칙) 는 유지하고, SPEC §6.4 의 헤드리스 Claude 행동 규칙(Runtime Rules) 을 **하단에 별도 섹션으로 추가**. 동일 파일을 dev-time / headless 양쪽이 공유한다.
+- Phase 2 에선 `db_runner.py` 없으므로 `--allowedTools` 에 `Bash` 미포함. Phase 3 에서 `Bash(python3 db_runner.py:*)` 추가.
+- 동시성 1 (SPEC §14). `queue.Queue` + 단일 worker thread. DM 도착 → 즉시 ack → worker 가 순차 처리.
+- Claude 호출은 `subprocess.run(["claude", "-p", ..., "--output-format", "json", "--max-turns", "20"], cwd=ROOT)`. stdout 의 JSON 마지막 메시지에서 `result` 추출.
+- 검증용으로 `repos/dispatch-api/` 가 없을 수 있으므로 더미 `repos/dispatch-api/README.md` 작성 (Phase 2 한정 임시 데이터, 실제 link 는 Jiny 가 추후 연결).
+
+### Task 2.1: CLAUDE.md 에 Runtime Rules 섹션 추가
+**Files:**
+- Modify: `CLAUDE.md` (append)
+
+- [ ] SPEC §6.4 의 "너의 역할 / 운영 원칙 / 워크플로우 / 모르면 멈춘다 / 절대 하지 말 것" 을 `## Runtime Rules (Headless Mode)` 아래에 그대로 추가. 한국어 유지.
+- [ ] 헤드리스 Claude 가 즉시 인식하도록 출력 포맷(진단 / 수정한 파일 / 추가 조치 필요) 도 함께 명시.
+
+### Task 2.2: prompt template 정의
+**Files:**
+- Create: `prompts/runner_prompt.txt`
+
+- [ ] SPEC §6.2 의 프롬프트 그대로. `{user_message}` 자리표시자 포함.
+- [ ] runner.py 가 파일을 로드해서 `format(user_message=...)` 으로 치환.
+
+### Task 2.3: runner.py 구현
+**Files:**
+- Create: `runner.py`
+
+- [ ] `run(user_message: str, request_id: str) -> dict` API.
+- [ ] `subprocess.run` 으로 `claude -p <prompt>` 실행:
+  - `--allowedTools "Read,Edit,Write,Grep,Glob"` (Phase 2 한정, Bash 제외)
+  - `--output-format json`
+  - `--max-turns 20`
+  - cwd=ROOT, timeout=원하는 만큼 (기본 600s)
+- [ ] stdout 전체를 `logs/claude/{request_id}.log` 에 저장.
+- [ ] stdout 마지막 줄(JSON) 파싱하여 `result` 필드 반환. 파싱 실패 시 raw 출력 + 에러 메시지 반환.
+- [ ] 실행 시간/exit code/turns 도 로그에 함께 기록.
+
+### Task 2.4: watcher.py 수정 — runner 연동 + 큐잉 + self-DM 필터
+**Files:**
+- Modify: `watcher.py`
+
+- [x] `_handle_event` 에서 echo 제거.
+- [x] DM 수신 시:
+  1. `request_id = ts + 짧은 hash` 생성
+  2. 즉시 ack 회신: "받았어요. 작업 시작합니다 (요청ID: {request_id}, 큐 대기: N)"
+  3. `(channel, text, request_id)` 를 `queue.Queue` 에 push
+- [x] 별도 daemon thread 의 worker:
+  - queue 에서 하나씩 꺼냄 → `runner.run(text, request_id)` 호출
+  - 성공 시 결과 텍스트를 채널에 post (3500자 초과면 잘라서 안내)
+  - 실패 시 "[{request_id}] 실패\n\n{err}" 회신
+- [x] worker 는 `main()` 에서 시작.
+
+### Task 2.4.1: self-DM 전용 필터 (정책 결정 (A))
+- [x] 시작 시 `conversations.open(users=Jiny)` 로 self-DM 채널 ID 확보 → 그 채널만 통과.
+- [x] `client_msg_id` 존재 여부로 사람 입력 여부 1차 판별 (Slack 공식 클라이언트만 부착, API 회신은 미부착 → echo 루프 자동 차단).
+- [x] watcher 가 chat_postMessage 로 보낸 메시지의 `ts` 를 `self_posted_ts` 에 기록 → 동일 ts 이벤트 무시 (안전망).
+- [x] 기존 `subtype`, `bot_id`, `user`, `channel_type` 검사 유지.
+
+### Task 2.5: 검증 데이터
+**Files:**
+- Create: `repos/dispatch-api/README.md` (Phase 2 임시 더미)
+
+- [ ] Phase 2 검증용 더미 README. 실제 dispatch-api 가 connect 되면 덮어쓰여도 무관 (심볼릭 링크 시 dummy 가 사라지지 않게 directory 자체를 link 하지 않으려면 Jiny 가 정하도록 안내).
+- [ ] 더미 내용: dispatch-api 의 가상 개요(배차 API, 주요 엔드포인트, 폴더 구조 3~4줄). 요약이 가능한 최소한의 본문.
+
+### Task 2.6: 검증 (Jiny 작업)
+- [ ] watcher 실행 (`python3 watcher.py`)
+- [ ] 휴대폰에서 봇에게 "repos/dispatch-api/README.md 요약해줘" DM
+- [ ] 봇이 즉시 ack 회신 후, 잠시 뒤 README 요약 텍스트 회신
+- [ ] `logs/claude/{request_id}.log` 에 transcript 기록 확인
+- [ ] prod URL `curl` 시도하라고 DM 으로 요청 시 Claude 가 거부하는지 확인 (Bash 미허용)
+- [ ] `git status` 실행하라고 요청 시 거부 확인
+
+---
+
+## Phase 3 이후 (개요만)
+
+- **Phase 3** — `db_runner.py` + 초기 쿼리 카탈로그 5~6개, PII 마스킹/LIMIT/TIMEOUT 강제, 감사 로그. runner 의 `--allowedTools` 에 `Bash(python3 db_runner.py:*)` 추가.
 - **Phase 4** — runner 결과 파싱 → diff 요약 포맷으로 DM 회신.
 - **Phase 5** — 통합 시나리오 (정산 누락 분석) + 보안 체크리스트 (SPEC §11) 전체 통과.
 
