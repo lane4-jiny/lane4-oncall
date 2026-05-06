@@ -1,0 +1,28 @@
+{
+  "mcpServers": {
+    "lane4-mysql": {
+      "type": "stdio",
+      "command": "npx",
+      "args": ["-y", "@benborla29/mcp-server-mysql"],
+      "env": {
+        "MYSQL_HOST": "${DB_RO_HOST}",
+        "MYSQL_PORT": "${DB_RO_PORT}",
+        "MYSQL_USER": "${DB_RO_USER}",
+        "MYSQL_PASS": "${DB_RO_PASSWORD}",
+        "MYSQL_DB": "${DB_RO_DATABASE}"
+      }
+    },
+    "redis": {
+      "type": "stdio",
+      "command": "uvx",
+      "args": [
+        "--from",
+        "redis-mcp-server@latest",
+        "redis-mcp-server",
+        "--url",
+        "${LANE4_REDIS_URL}"
+      ],
+      "env": {}
+    }
+  }
+}

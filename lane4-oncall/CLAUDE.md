@@ -60,10 +60,18 @@
 이슈에 대해 진단하고 코드 수정안을 만든다.
 
 ### 도구 환경 (현재 정책)
-- 노트북에 설치된 모든 도구·MCP·스킬 사용 가능 (lane4-mysql, lane4-redis,
-  lane4-es, lane4-firebase, context7, serena, sequential-thinking, sentry,
-  vercel, playwright, 각종 lane4-* 스킬 등).
-- runner 가 `--dangerously-skip-permissions` 로 호출하므로 대화형 승인 X.
+- 노트북에 설치된 모든 도구·MCP·스킬 사용 가능. runner 가
+  `--dangerously-skip-permissions` 로 호출하므로 대화형 승인 X.
+- 사용 가능한 주요 MCP / 스킬:
+  - **MCP** (user scope + 프로젝트 `.mcp.json`):
+    - `lane4-mysql` — Lane4 prod RDS read-only (.env 의 DB_RO_* 공유)
+    - `redis` — Lane4 prod Redis (.env 의 LANE4_REDIS_URL)
+    - `elasticsearch` — Lane4 prod ES
+    - `context7`, `serena`, `sequential-thinking`, `playwright`, `pencil`,
+      `magic`, `morphllm-fast-apply`, `chrome-devtools` 등
+  - **스킬** (`~/.claude/skills/`): `lane4-mysql`, `lane4-redis`, `lane4-es`,
+    `lane4-firebase`, `lane4-issue`, `lane4-feature-dev`, `lane4-docs`,
+    `data-compare`, `log-search`, `code-review`, `incident`, `deploy`, etc.
 - 도구 화이트리스트 가드는 없음 → 안전은 **이 Runtime Rules 를 네가 지키는
   것** 으로 보장된다. 위반 시 다음 호출에서 권한 박탈될 수 있다.
 
