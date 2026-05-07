@@ -396,6 +396,92 @@ fallback, `lane4-issue`/`lane4-firebase` 등 Lane4 도메인 스킬 활용 가�
 
 ---
 
+## Phase 7 — 코드 수정 → diff 회신 → OK/피드백 → develop 푸시 루프 (현재)
+
+**완료 기준:**
+1. self-DM "lane4-driver-api 의 X 함수에 null check 추가해줘" → Claude 가
+   IdeaProjects/lane4-driver-api 에서 develop 최신화 → 수정 → diff 패치 첨부 +
+   "OK / 피드백 회신 주세요" 안내.
+2. thread 안에서 "ok" / "오케이" / "👍" → patch_runner apply 가 commit + push origin develop
+   실행 → 결과(SHA, push 상태) 회신.
+3. thread 안에서 텍스트 피드백("여기 try-catch 빼고") → 재수정 + 새 diff 첨부.
+4. 변경 5파일·300 LOC 초과면 거부, 사용자가 "force OK" 같은 명시적 옵트인 시에만 진행.
+5. 레포에 npm `lint`/`build` script 있으면 실행 후 통과해야 push.
+
+**핵심 결정 (Jiny 컨펌 완료):**
+- 작업 디렉토리: `/Users/ojieun/IdeaProjects/lane4-*` 직접 사용 (퇴근 후 위주, 충돌 위험 낮음).
+- 푸시 방식: develop branch 에 직접 commit + push (회사가 PR 미사용).
+- 안전 가드: 파일 ≤ 5 / LOC ≤ 300, 초과 시 `--force-large` 명시 필요.
+- 사전 검사: package.json 의 `lint`/`build` 가 있으면 자동 실행, 실패 시 push 차단.
+- git 직접 호출은 여전히 금지. **`patch_runner.py` 만 유일한 git entrypoint**.
+
+### Task 7.1: patch_runner.py 작성 ✅
+**Files:**
+- Create: `patch_runner.py`
+
+서브커맨드:
+- [x] `prepare --repo <name>`:
+  - `~/IdeaProjects/lane4-<name>` 경로 검증 (정규식 `^lane4-[a-z0-9][a-z0-9-]*$`).
+  - `git status --porcelain` 비어있어야 함. 더러우면 거부 + 안내.
+  - `git fetch origin develop` → `git checkout develop` → `git pull --ff-only origin develop`.
+  - stdout: `{ok, repo_path, branch, head_sha, head_message}`.
+- [x] `diff --repo <name> --rid <rid>`:
+  - `git add -N .` 후 `git diff` → `logs/exports/<rid>/<repo>.patch` 저장.
+  - shortstat 파싱 (files_changed, insertions, deletions).
+  - stdout: `{ok, files, files_changed, insertions, deletions, patch_path, summary}`.
+- [x] `apply --repo <name> --rid <rid> --message <msg> [--force-large]`:
+  - 현재 branch == develop 검증.
+  - 가드: 파일 ≤ 5, LOC(insertions+deletions) ≤ 300, 초과 시 `--force-large` 없으면 거부.
+  - npm scripts 검출 후 lint/build 있으면 실행, 실패 시 거부.
+  - `git add -A` → `git commit -m <msg>` → `git push origin develop`.
+  - stdout: `{ok, commit_sha, files_changed, insertions, deletions, checks, push_stdout}`.
+- [x] `status --repo <name>`: 디버그용 dirty/branch/sha 조회.
+- [x] `LANE4_TARGET_BRANCH` 환경변수로 브랜치명 override (default `develop`).
+- [x] `IDEAPROJECTS_DIR` 환경변수로 작업 사본 위치 override (default `~/IdeaProjects`).
+
+### Task 7.2: CLAUDE.md Runtime Rules 갱신 ✅
+- [x] 운영 원칙 #2 "git 일체 금지" → "git 직접 호출 금지. 단 `python3 patch_runner.py`
+  를 통한 prepare/diff/apply 만 예외".
+- [x] 운영 원칙 #4 코드 수정 디렉토리 → "기본 `repos/` 또는 `~/IdeaProjects/lane4-*`".
+- [x] 새 워크플로우 항목 추가: 코드 수정 요청 시 prepare → Edit → diff → 컨펌 대기 →
+  OK/피드백 응답에 따라 apply or 재수정.
+- [x] 출력 포맷에 "## 다음 액션" 섹션 추가 (OK 대기 / push 완료 / 추가 피드백 필요).
+
+### Task 7.3: prompts 갱신 ✅
+**Files:**
+- Modify: `prompts/runner_prompt.txt`
+- Modify: `prompts/runner_followup_prompt.txt`
+- Modify: `runner.py` (`{request_id}` 자리표시자 치환 추가)
+
+- [x] `runner_prompt.txt`:
+  - "코드 수정 요청 시 워크플로우" 블록 추가 (prepare → edit → diff → 컨펌 대기).
+  - patch_runner.py 사용법 예시 (subcommand 별 1줄).
+  - 출력 포맷에 "## 다음 액션" 추가.
+- [x] `runner_followup_prompt.txt`:
+  - 후속 메시지 분기:
+    - 동의 표현(ok/오케이/👍/네 등) → `patch_runner.py apply` 실행 + 결과 회신.
+    - 피드백 텍스트 → 추가 Edit → `patch_runner.py diff` 다시 → 컨펌 재요청.
+    - 큰 변경 force 의사 표현 ("그래도 진행", "force OK") → `--force-large` 추가.
+  - 동일 출력 포맷 유지.
+- [x] `runner.py._build_prompt` 가 `{request_id}` 자리표시자를 치환하도록 인자 추가.
+
+### Task 7.4: 검증 (Jiny 작업)
+- [ ] watcher 재기동 후 self-DM "lane4-{some-repo} 의 README 끝에 한 줄 추가해줘"
+  → diff 패치 첨부 + 컨펌 대기 안내 도착.
+- [ ] thread 안에서 "ok" → push 결과 회신, GitHub 에서 develop HEAD 업데이트 확인.
+- [ ] 새 thread 에서 6파일 이상 수정 요청 → 거부 메시지 도착, "force OK" 추가 시 push.
+- [ ] lint 가 실패하는 변경 만들기 → push 차단되고 lint 출력 회신.
+- [ ] thread 안 피드백 ("여기 한 줄 더") → 새 diff 도착, 다시 OK 시 추가 commit push.
+
+### 보안/안정성 체크
+- [ ] 레포 이름 정규식 외부 입력 거부 (path traversal 차단).
+- [ ] develop 외 branch 에서 apply 거부.
+- [ ] dirty working tree 상태에서 prepare 거부 (사용자 작업 보호).
+- [ ] `--force-large` 없이 한계 초과 시 거부.
+- [ ] lint/build 실패 시 commit/push 모두 차단.
+
+---
+
 ## Review (Phase 완료 시 채움)
 
 - Phase 1 완료 일시: _

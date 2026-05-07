@@ -53,12 +53,18 @@ class RunResult:
     exports: list[Path] = field(default_factory=list)
 
 
-def _build_prompt(template_path: Path, user_message: str, export_dir: Path) -> str:
+def _build_prompt(
+    template_path: Path,
+    user_message: str,
+    export_dir: Path,
+    request_id: str,
+) -> str:
     template = template_path.read_text(encoding="utf-8")
     return (
         template
         .replace("{user_message}", user_message)
         .replace("{export_dir}", str(export_dir))
+        .replace("{request_id}", request_id)
     )
 
 
@@ -140,7 +146,7 @@ def run(
     export_dir.mkdir(parents=True, exist_ok=True)
 
     template_path = PROMPT_FOLLOWUP_TEMPLATE if resume else PROMPT_TEMPLATE
-    prompt = _build_prompt(template_path, user_message, export_dir)
+    prompt = _build_prompt(template_path, user_message, export_dir, request_id)
     started = time.monotonic()
 
     try:

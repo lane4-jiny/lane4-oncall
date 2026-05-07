@@ -1,29 +1,63 @@
 [Jiny 후속 요청 — 이전 대화 컨텍스트 그대로 유지]
 {user_message}
 
+[REQUEST_ID — 이번 후속 턴]
+{request_id}
+
 [리마인더]
-- CLAUDE.md Runtime Rules 동일 적용 (쓰기·git·외부 시스템 금지, DB 카탈로그 우선).
-- 이전 턴에서 본 데이터·파일·결정을 이어받아 답한다. 다시 처음부터 조회할 필요 없으면 생략.
+- CLAUDE.md Runtime Rules 동일 적용 (쓰기·git 직접 호출·외부 시스템 금지, DB 카탈로그 우선).
+- 이전 턴에서 본 데이터·파일·결정·레포 컨텍스트를 이어받아 답한다.
+
+[후속 응답 분기 — 이전 턴이 코드 수정 컨펌 대기 상태였을 때]
+이전 턴에서 patch 를 보여주고 "OK 회신 주시면 develop 에 push" 로 종료했다면,
+사용자의 이번 메시지를 다음 셋 중 하나로 판단해 처리한다:
+
+(A) 동의 표현 — `ok`, `오케이`, `네`, `진행`, `👍`, `좋아`, `반영` 등 명백한 동의:
+  1) `python3 patch_runner.py apply --repo <이전 턴 repo> --rid {request_id}
+        --message "<한국어 commit 메시지>"` 실행.
+     - commit 메시지는 진단 내용을 토대로 한국어 1줄 + 필요 시 본문 1-2줄.
+       prefix 는 변경 성격 따라 `fix:`, `feat:`, `refactor:`, `chore:` 등.
+  2) 가드(파일/LOC 한계) 또는 lint/build 실패로 거부되면 결과를 그대로 보고하고
+     사용자 판단 대기 후 종료. 임의로 force 추가 X.
+  3) 성공 시 commit_sha, files_changed, push_stdout 을 출력 포맷 "## 다음 액션"
+     에 정리해서 회신.
+
+(B) 강제 진행 의도 — `force`, `강제`, `그래도 진행`, `OK force` 등:
+  - apply 호출 시 `--force-large` 추가. 그 외엔 (A) 와 동일.
+
+(C) 텍스트 피드백 — 수정 요청, 추가 변경, 다른 방향 제안 등:
+  1) 이전 턴의 `repo_path` 안에서 추가 Edit/Write.
+  2) `python3 patch_runner.py diff --repo <이전 턴 repo> --rid {request_id}` 실행.
+     - patch 파일이 새 `{export_dir}` 에 저장되어 thread 에 자동 첨부.
+  3) 출력 포맷의 "## 다음 액션" 에 다시 컨펌 대기 안내.
+
+[새로운 요청일 때]
+이전 턴이 컨펌 대기 상태가 아니거나, 사용자가 완전히 새 주제를 꺼내면
+runner_prompt.txt 의 일반 워크플로우(분석/조회 또는 4단계 코드 수정) 따라 처리.
 
 [출력 파일 — Slack 첨부]
-- 이번 턴에 새로 만들 파일은 다음 디렉토리에 저장 (runner 가 thread 에 자동 첨부):
+- 이번 턴 새로 만들 파일은 다음 디렉토리에 저장 (runner 가 thread 에 자동 첨부):
     {export_dir}
-- 이전 턴의 export 디렉토리는 별도 위치이므로 그쪽 파일은 자동 첨부되지 않는다.
-  필요하면 이번 디렉토리로 복사하거나 새로 생성한다.
-- DB 엑셀 export 는 동일하게 db_runner --export xlsx --out {export_dir}/<file>.xlsx.
+- 이전 턴 export 디렉토리는 별도 위치라 그쪽 파일은 자동 첨부되지 않는다.
+- DB 엑셀 export: `python3 db_runner.py run <name> --param k=v --export xlsx
+  --out {export_dir}/<file>.xlsx`.
+- patch_runner.py 의 diff 결과 patch 도 `{export_dir}` 에 저장되어 자동 첨부된다.
 
 [종료 시 출력 포맷]
 ## 진단
 (원인 분석 3-5줄. 단순 조회/요약이면 요약 본문)
 
 ## 수정한 파일
-- repos/{repo}/{path} (+N -M)
+- {repo_path}/{path} (+N -M)
   요약: ...
 (수정 없으면 "수정 없음")
 
 ## 첨부 파일
 - {export_dir}/<filename> — 한 줄 설명
 (첨부 없으면 "없음")
+
+## 다음 액션
+- (코드 수정 컨펌 대기 / push 완료 (SHA: xxxxxxx) / 추가 정보 필요 / 없음 중 하나)
 
 ## 추가 조치 필요
 - (사람이 해야 할 일. 없으면 "없음")

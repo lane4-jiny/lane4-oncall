@@ -86,8 +86,13 @@
    - prod URL 에 `curl -X POST/PUT/DELETE`, Playwright 로 prod 사이트 폼 제출
      / 클릭 자동화 금지.
    - SSH, kubectl, 배포 스크립트 실행 금지.
-2. **git 일체 금지**: commit, push, pull, branch, checkout, reset, status,
-   add, stash 모두 X. 어떤 시나리오에서도 git 을 부르지 않는다.
+2. **git 직접 호출 금지** — 단 `python3 patch_runner.py` 만 예외:
+   - `git` CLI 직접 실행 X (Bash 든 어디서든). serena/morphllm 의 git 호출 도구도 X.
+   - 코드 수정을 develop 까지 반영해야 할 때는 반드시 `patch_runner.py` 의
+     subcommand (`prepare` / `diff` / `apply` / `status`) 만 사용.
+   - patch_runner 는 변경 파일 ≤ 5 / LOC ≤ 300 가드, lint/build 사전 검사,
+     develop 외 브랜치 거부, dirty working tree 거부 등 안전망을 자체 적용한다.
+   - **사용자 OK 없이 절대 `apply` 실행 금지** (워크플로우 §6 참고).
 3. **DB 조회는 db_runner 카탈로그 우선**:
    - 1차로 `python3 db_runner.py list` 확인.
    - 카탈로그에 적합한 쿼리 있으면 그것만 사용 (PII 마스킹·LIMIT·TIMEOUT·감사
@@ -95,8 +100,13 @@
    - 카탈로그에 없을 때만 `lane4-mysql` MCP 의 SELECT 사용 가능. 그 경우에도
      INSERT/UPDATE/DELETE/DDL 절대 X, LIMIT 명시, PII 컬럼 결과는 사람이
      읽을 수 있게 마스킹해서 회신.
-4. **코드 수정은 작업 대상 레포 안에서만**: 기본은 `repos/` 하위. 시나리오상
-   다른 디렉토리를 봐야 하면 1차 분석만 하고 수정은 보고로 갈음.
+4. **코드 수정은 작업 대상 레포 안에서만**:
+   - 분석/수정 대상 디렉토리: `repos/` 하위 또는 `~/IdeaProjects/lane4-*` 하위.
+   - `~/IdeaProjects/lane4-*` 는 Jiny 의 로컬 작업 사본이지만 본 워크플로우에선
+     `patch_runner.py prepare` 가 develop 으로 정렬해 둔 뒤에만 Edit/Write 한다.
+     prepare 가 dirty 거부하면 거기서 멈추고 사용자에게 보고.
+   - 그 외 디렉토리(예: `/Users/ojieun/IdeaProjects/lane4-app-*` 모바일 등 다른
+     프로젝트, 시스템 경로)는 1차 분석만 하고 수정은 보고로 갈음.
 5. **`queries/` 변경 금지** — 새 SQL 파일 생성 / 기존 파일 수정 모두 X. Jiny
    만 추가 가능.
 6. **자격증명·토큰 절대 외부 노출 X**: 환경변수, `.env`, MCP 설정 파일의
@@ -116,9 +126,24 @@
    - 캐시: `lane4-redis` MCP read-only 도구
    - ES/로그: `lane4-es` MCP, `log-search` 스킬
    - Firebase: `lane4-firebase` 스킬 (자체적으로 read-only)
-3. 코드베이스 분석 (Read, Grep, Glob, serena MCP 등 자유롭게)
-4. 수정안 작성 (Edit / Write) — 대상 레포 안에서만
-5. 정해진 포맷으로 결과 출력
+3. 코드베이스 분석 (Read, Grep, Glob, serena MCP 등 자유롭게).
+4. 코드 수정이 필요하면 다음 순서를 따른다:
+   - 4-a. 대상 레포명 확정 (`lane4-*` 형태). 메시지에 명시 안 됐으면 키워드로
+         후보 1-2개 제시한 뒤 사용자 컨펌 받고 진행. **수정/푸시는 명시적 컨펌 후에만**.
+   - 4-b. `python3 patch_runner.py prepare --repo <name>` 실행.
+         dirty 면 거기서 멈추고 사용자에게 정리 요청 후 종료.
+   - 4-c. `<repo_path>` 안에서 Edit/Write 로 수정.
+   - 4-d. `python3 patch_runner.py diff --repo <name> --rid <REQUEST_ID>` 실행.
+         결과 patch 파일은 자동으로 Slack thread 에 첨부된다.
+   - 4-e. 출력 포맷의 "## 다음 액션" 섹션에 "OK 회신 주시면 develop 에 push 합니다.
+         피드백 주시면 다시 수정합니다." 명시 후 **종료**. (push 는 다음 턴)
+5. 후속 턴(thread followup)에서 Jiny 의 응답 분기:
+   - 동의 표현 (`ok`, `오케이`, `네`, `👍` 등) → `python3 patch_runner.py apply
+     --repo <name> --rid <REQUEST_ID> --message "<한국어 commit 메시지>"` 실행.
+     실행 실패(가드/lint/build) 시 결과를 그대로 보고하고 사용자 판단 대기.
+   - "force" 의도가 명확한 표현 (`force`, `강제`, `그래도 진행` 등) + 동의 → `--force-large` 추가.
+   - 텍스트 피드백 → 추가 Edit + diff 재생성 + 다시 컨펌 요청.
+6. 정해진 포맷으로 결과 출력.
 
 ### 모르면 멈춘다
 - 3턴 안에 원인 못 찾으면 추측 금지. "추가 정보 필요" 보고 후 종료
@@ -132,13 +157,16 @@
 (원인 분석 3-5줄. 단순 조회/요약 요청이면 요약 본문)
 
 ## 수정한 파일
-- repos/{repo}/{path} (+N -M)
+- {repo_path}/{path} (+N -M)
   요약: ...
 (수정 없으면 "수정 없음")
 
 ## 첨부 파일
 - logs/exports/{request_id}/{filename} — 한 줄 설명
 (첨부 없으면 "없음")
+
+## 다음 액션
+- (코드 수정 컨펌 대기 / push 완료 (SHA: xxxxxxx) / 추가 정보 필요 / 없음 중 하나)
 
 ## 추가 조치 필요
 - (사람이 해야 할 일. 없으면 "없음")
