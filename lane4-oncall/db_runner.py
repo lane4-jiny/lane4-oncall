@@ -6,13 +6,15 @@ CLI:
     python3 db_runner.py list
     python3 db_runner.py describe <name>
     python3 db_runner.py run <name> [--param key=value ...]
+    python3 db_runner.py run <name> [--param ...] --export xlsx --out logs/exports/<rid>/<file>.xlsx
 
 런타임 강제:
 - LIMIT min(쿼리내명시, QUERY_MAX_ROWS) 자동 부착
 - SET SESSION MAX_EXECUTION_TIME = QUERY_TIMEOUT_SECONDS * 1000
 - read-only DB 계정 사용
-- pii_columns 자동 마스킹
-- 감사 로그 logs/queries/{ts}-{name}.json (행 데이터 미포함)
+- pii_columns 자동 마스킹 (xlsx export 도 마스킹된 행을 기록)
+- 감사 로그 logs/queries/{ts}-{name}.json (행 데이터 미포함, export 경로는 기록)
+- --out 은 logs/exports/ 하위만 허용 (path traversal 차단)
 """
 
 from __future__ import annotations
@@ -35,6 +37,9 @@ QUERY_LOG_DIR = ROOT / "logs" / "queries"
 
 DEFAULT_MAX_ROWS = 100
 DEFAULT_TIMEOUT_SECONDS = 5
+
+EXPORTS_DIR = ROOT / "logs" / "exports"
+SUPPORTED_EXPORT_FORMATS = ("xlsx",)
 
 META_KEYS = ("name", "description", "params", "pii_columns")
 
@@ -360,6 +365,7 @@ def _write_audit_log(
     duration_ms: int | None,
     ok: bool,
     error: str | None,
+    exported: str | None = None,
 ) -> Path:
     QUERY_LOG_DIR.mkdir(parents=True, exist_ok=True)
     ts = datetime.now().strftime("%Y%m%d-%H%M%S-%f")
@@ -372,6 +378,7 @@ def _write_audit_log(
         "duration_ms": duration_ms,
         "ok": ok,
         "error": error,
+        "exported": exported,
     }
     path.write_text(_dump_json(payload), encoding="utf-8")
     return path
@@ -447,6 +454,83 @@ def _execute(spec: QuerySpec, params: dict[str, Any], cfg: DbConfig) -> tuple[li
 
 
 # ---------------------------------------------------------------------------
+# Export — xlsx
+# ---------------------------------------------------------------------------
+
+
+def _resolve_export_path(out: str) -> Path:
+    """`--out` 경로를 검증·해석. logs/exports/ 하위만 허용."""
+    candidate = Path(out)
+    if not candidate.is_absolute():
+        candidate = (ROOT / candidate).resolve()
+    else:
+        candidate = candidate.resolve()
+    exports_root = EXPORTS_DIR.resolve()
+    try:
+        candidate.relative_to(exports_root)
+    except ValueError:
+        raise ValueError(
+            f"--out 경로는 {EXPORTS_DIR.relative_to(ROOT)}/ 하위만 허용: {out}"
+        )
+    if candidate.is_dir():
+        raise ValueError(f"--out 이 디렉토리를 가리킴: {out}")
+    return candidate
+
+
+def _safe_sheet_name(name: str) -> str:
+    invalid = set("[]:*?/\\")
+    cleaned = "".join("_" if c in invalid else c for c in name).strip()
+    if not cleaned:
+        cleaned = "result"
+    return cleaned[:31]
+
+
+def _to_excel_cell(value: Any) -> Any:
+    """openpyxl 셀 값으로 안전 변환."""
+    if value is None:
+        return ""
+    if isinstance(value, Decimal):
+        try:
+            return float(value)
+        except (ValueError, OverflowError):
+            return str(value)
+    if isinstance(value, (datetime, date)):
+        return value
+    if isinstance(value, bytes):
+        return value.decode("utf-8", errors="replace")
+    if isinstance(value, (int, float, str, bool)):
+        return value
+    return str(value)
+
+
+def _write_xlsx(path: Path, sheet_name: str, columns: list[str], rows: list[dict]) -> None:
+    try:
+        from openpyxl import Workbook  # type: ignore
+        from openpyxl.styles import Font  # type: ignore
+    except ImportError as exc:
+        raise RuntimeError(
+            "openpyxl 미설치. `pip install openpyxl` 또는 requirements.txt 재설치 필요."
+        ) from exc
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+
+    wb = Workbook()
+    ws = wb.active
+    ws.title = _safe_sheet_name(sheet_name)
+
+    bold = Font(bold=True)
+    if columns:
+        ws.append(columns)
+        for cell in ws[1]:
+            cell.font = bold
+
+    for row in rows:
+        ws.append([_to_excel_cell(row.get(col)) for col in columns])
+
+    wb.save(path)
+
+
+# ---------------------------------------------------------------------------
 # 명령 핸들러
 # ---------------------------------------------------------------------------
 
@@ -492,6 +576,32 @@ def cmd_run(args: argparse.Namespace) -> int:
         print(_dump_json({"ok": False, "query": args.name, "error": msg}))
         return 2
 
+    export_format: str | None = args.export
+    export_out: Path | None = None
+    if export_format:
+        if export_format not in SUPPORTED_EXPORT_FORMATS:
+            msg = f"미지원 export 형식: {export_format} (지원: {', '.join(SUPPORTED_EXPORT_FORMATS)})"
+            _write_audit_log(
+                name=spec.name, params={}, row_count=None, duration_ms=None, ok=False, error=msg
+            )
+            print(_dump_json({"ok": False, "query": spec.name, "error": msg}))
+            return 2
+        if not args.out:
+            msg = "--export 사용 시 --out 필수"
+            _write_audit_log(
+                name=spec.name, params={}, row_count=None, duration_ms=None, ok=False, error=msg
+            )
+            print(_dump_json({"ok": False, "query": spec.name, "error": msg}))
+            return 2
+        try:
+            export_out = _resolve_export_path(args.out)
+        except ValueError as exc:
+            _write_audit_log(
+                name=spec.name, params={}, row_count=None, duration_ms=None, ok=False, error=str(exc)
+            )
+            print(_dump_json({"ok": False, "query": spec.name, "error": str(exc)}))
+            return 2
+
     try:
         raw = _parse_cli_params(args.param or [])
         params = _build_params(spec, raw)
@@ -523,6 +633,24 @@ def cmd_run(args: argparse.Namespace) -> int:
 
     masked_rows = mask_rows(rows, spec.pii_columns)
 
+    exported_path: str | None = None
+    if export_format == "xlsx" and export_out is not None:
+        try:
+            _write_xlsx(export_out, spec.name, columns, masked_rows)
+            exported_path = str(export_out)
+        except Exception as exc:
+            err = f"{type(exc).__name__}: {exc}"
+            _write_audit_log(
+                name=spec.name,
+                params=params,
+                row_count=len(masked_rows),
+                duration_ms=duration_ms,
+                ok=False,
+                error=err,
+            )
+            print(_dump_json({"ok": False, "query": spec.name, "params": params, "error": err}))
+            return 5
+
     _write_audit_log(
         name=spec.name,
         params=params,
@@ -530,17 +658,21 @@ def cmd_run(args: argparse.Namespace) -> int:
         duration_ms=duration_ms,
         ok=True,
         error=None,
+        exported=exported_path,
     )
 
-    payload = {
+    payload: dict[str, Any] = {
         "ok": True,
         "query": spec.name,
         "params": params,
         "row_count": len(masked_rows),
         "duration_ms": duration_ms,
         "columns": columns,
-        "rows": masked_rows,
     }
+    if exported_path:
+        payload["exported"] = exported_path
+    else:
+        payload["rows"] = masked_rows
     print(_dump_json(payload))
     return 0
 
@@ -562,6 +694,17 @@ def build_parser() -> argparse.ArgumentParser:
     pr = sub.add_parser("run", help="쿼리 실행")
     pr.add_argument("name")
     pr.add_argument("--param", action="append", default=[], help="key=value (반복 가능)")
+    pr.add_argument(
+        "--export",
+        choices=SUPPORTED_EXPORT_FORMATS,
+        default=None,
+        help="결과를 파일로 저장 (현재 xlsx 지원). 미지정 시 JSON 만 stdout 으로 출력.",
+    )
+    pr.add_argument(
+        "--out",
+        default=None,
+        help="export 출력 경로. logs/exports/ 하위만 허용. --export 와 함께 필수.",
+    )
 
     return p
 
