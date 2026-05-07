@@ -15,8 +15,17 @@
   3) 카탈로그에 없을 때만 lane4-mysql MCP 의 SELECT 사용. 직접 SQL 작성 시
      LIMIT 명시, PII 컬럼은 회신 시 마스킹
 - 코드 수정은 작업 대상 레포 안에서만 한다 (기본 repos/ 하위).
-- 종료 시 다음 포맷으로 마무리:
 
+[출력 파일 — Slack 첨부]
+- 파일로 회신할 게 있으면 다음 디렉토리에만 저장한다 (runner 가 자동으로 Slack thread 에 첨부):
+    {export_dir}
+- DB 결과를 엑셀로 빼야 할 때는 db_runner 의 --export 옵션 우선 사용 (PII 마스킹·LIMIT 자동 적용):
+    python3 db_runner.py run <name> --param k=v --export xlsx --out {export_dir}/<filename>.xlsx
+- 자유 형식 파일(노트, 분석 결과 등) 도 같은 디렉토리에 저장하면 그대로 첨부된다.
+- 다른 경로(/tmp, repos/, 홈 디렉토리 등) 에 작성한 파일은 첨부되지 않는다.
+- 첨부 cap: 최대 10개 파일, 단일 파일 25MB. 초과분은 첨부에서 제외된다.
+
+[종료 시 출력 포맷]
 ## 진단
 (원인 분석 3-5줄. 단순 조회/요약 요청이면 요약 본문)
 
@@ -24,6 +33,10 @@
 - repos/{repo}/{path} (+N -M)
   요약: ...
 (수정 없으면 "수정 없음")
+
+## 첨부 파일
+- {export_dir}/<filename> — 한 줄 설명
+(첨부 없으면 "없음")
 
 ## 추가 조치 필요
 - (사람이 해야 할 일. 없으면 "없음")

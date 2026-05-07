@@ -6,6 +6,8 @@ logs/dm/*
 logs/queries/*
 logs/claude/*
 logs/diffs/*
+logs/exports/*
+logs/sessions.json
 !logs/**/.gitkeep
 
 # 회사 레포 심볼릭 링크/clone

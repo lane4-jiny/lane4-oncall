@@ -257,6 +257,145 @@ fallback, `lane4-issue`/`lane4-firebase` 등 Lane4 도메인 스킬 활용 가�
 
 ---
 
+## Phase 6 — Thread follow-up + 파일 첨부 (현재 작업 범위)
+
+**완료 기준:**
+1. self-DM 의 thread 안에서 후속 메시지 보내면 같은 Claude 세션으로 이어진다 ("방금 그 trip의 driver는?" 류).
+2. "배차 내역 엑셀로 뽑아줘" → catalog 쿼리 실행 → xlsx 파일이 thread 회신에 첨부된다.
+3. Claude 가 임의로 `logs/exports/<rid>/*` 에 파일 작성해도 자동 첨부된다.
+4. 24시간 경과한 thread 는 새 세션으로 시작.
+
+**핵심 결정:**
+- 세션 식별: Python 측에서 UUID4 사전 생성 → `claude --session-id <uuid>` 로 첫 턴 실행, `--resume <uuid>` 로 후속 턴.
+  Claude 의 출력 파싱 의존 없음.
+- 세션 키: Slack `event.thread_ts` 가 있으면 그 값, 없으면 `event.ts` (top-level 새 메시지 → 본인 ts 가 곧 thread anchor).
+- 회신 시 `chat_postMessage(thread_ts=<key>)` 로 thread 안에 답변. → 다음 메시지가 자동으로 thread reply 가 됨.
+- 세션 스토어: `logs/sessions.json` (단일 worker → 동시 쓰기 없음).
+  Schema: `{ "<thread_ts>": { "session_id": "<uuid>", "channel": "...", "last_at": "ISO8601", "request_ids": [...] } }`.
+  TTL 24h: `last_at` 기준. 만료 시 entry 삭제 후 새 세션.
+- 파일 업로드 디렉토리: `logs/exports/<request_id>/`. 매 요청마다 runner 가 생성, prompt 에 경로 주입. claude 종료 후 worker 가 dir scan → 모두 업로드.
+- 파일 형식: xlsx (openpyxl). csv/json 은 보류. 단 ad-hoc 으로 Claude 가 dir 에 다른 형식 파일 만들면 그대로 업로드 (제한 X).
+- 안전 가드:
+  - 업로드 파일 개수 최대 10개, 단일 파일 최대 25MB (Slack 기본 제한 50MB 보다 보수적).
+  - export dir 외 경로는 업로드 X.
+  - DB 행 데이터의 PII 는 db_runner 가 export 시점에 마스킹 (이미 적용되는 마스킹 그대로 xlsx 에 기록).
+
+### Task 6.1: Slack scope 추가 안내 (Jiny 작업)
+- [ ] Slack 앱 OAuth & Permissions → User Token Scopes 에 `files:write` 추가.
+- [ ] 재설치(Reinstall) 후 새 `xoxp-` 토큰을 `.env` 에 갱신.
+- [ ] (선택) 권장 scope: `files:read` — 본인 첨부 메시지를 watcher 가 읽을 일은 현재 없음. 보류.
+
+### Task 6.2: 세션 스토어 모듈 ✅
+**Files:**
+- Create: `session_store.py`
+
+요구사항:
+- [x] `load() -> dict[str, dict]` — `logs/sessions.json` 읽기. 없거나 깨졌으면 빈 dict.
+- [x] `save(data: dict)` — atomic write (`tempfile + rename`).
+- [x] `get_active(thread_ts: str, ttl_seconds: int = 86400) -> dict | None` — 만료된 entry 는 None.
+- [x] `set_active(thread_ts: str, *, session_id: str, channel: str, request_id: str)` — last_at 갱신, request_ids append (최근 20개만 유지).
+- [x] `purge_expired(ttl_seconds: int = 86400)` — 만료 entry 정리. watcher 시작 시 1회 호출.
+- [x] thread-safe: `threading.Lock` (worker 1 thread 라 사실상 불필요하지만 방어적).
+
+### Task 6.3: runner.py — session 관리 + export dir ✅
+**Files:**
+- Modify: `runner.py`
+- Create: `prompts/runner_followup_prompt.txt`
+
+요구사항:
+- [x] `RunResult` 에 `session_id: str`, `exports: list[Path]` 필드 추가.
+- [x] `run(user_message, request_id, *, session_id: str | None = None, resume: bool = False)`:
+  - `session_id is None` → `uuid.uuid4()` 생성 → `--session-id <uuid>` 로 실행.
+  - `resume=True` → `--resume <session_id>` 로 실행. 이때 prompt 는 followup template 사용.
+  - 양쪽 모두 export_dir = `logs/exports/<request_id>/` 미리 생성 후 prompt 의 `{export_dir}` 자리표시자에 주입.
+- [x] 종료 후 export_dir 안의 파일 목록(top-level 만, 재귀 X) 을 RunResult.exports 에 담아 반환.
+- [x] 기존 prompt template 에 `{export_dir}` 추가:
+  ```
+  [출력 파일]
+  파일로 회신할 게 있으면 다음 디렉토리에만 저장한다 (자동으로 Slack 에 첨부됨):
+    {export_dir}
+  - DB 결과를 엑셀/CSV 로 보낼 땐 가능하면 db_runner 의 --export 옵션 사용:
+      python3 db_runner.py run <name> --param k=v --export xlsx --out {export_dir}/<filename>.xlsx
+  - 자유 형식 파일도 이 디렉토리에 저장하면 그대로 첨부된다.
+  - 다른 경로에 작성한 파일은 첨부되지 않는다.
+  ```
+- [x] `prompts/runner_followup_prompt.txt` — Runtime Rules 재설명 없이 새 요청만 + export_dir 안내. 첫 줄에
+  `[Jiny 후속 요청 — 이전 대화 컨텍스트 그대로 유지]`.
+
+### Task 6.4: watcher.py — thread 인지 + 파일 업로드 ✅
+**Files:**
+- Modify: `watcher.py`
+
+요구사항:
+- [x] `WorkItem` 에 `thread_ts: str` 추가.
+- [x] `_handle_event`:
+  - `event.thread_ts or event.ts` 로 thread key 산출.
+  - 즉시 ack 회신 시 `thread_ts=key` 부여 → 사용자가 thread 안에서 답변하도록 유도.
+  - WorkItem 에 thread_ts 포함.
+- [x] worker 시작 시 `session_store.purge_expired()` 1회 호출.
+- [x] worker:
+  1. `entry = session_store.get_active(thread_ts)`
+  2. `if entry`: `runner.run(text, rid, session_id=entry["session_id"], resume=True)`
+     `else`: `sid = None; runner.run(text, rid)` (uuid 는 runner 내부 생성)
+  3. ok 이면 `session_store.set_active(thread_ts, session_id=..., channel=..., request_id=rid)`
+- [x] `_post_message` / `_post_result` 에 `thread_ts` 인자 추가, `chat_postMessage(thread_ts=...)` 로 회신.
+- [x] 신규 함수 `_upload_files(ctx, channel, request_id, paths, thread_ts)`:
+  - 각 path 에 대해 size 체크 (>25MB 면 skip + 사용자에게 안내 텍스트로 회신).
+  - 최대 10개 까지만. 초과분은 skip + 안내.
+  - `ctx.web.files_upload_v2(channel=channel, file=str(path), filename=path.name, thread_ts=thread_ts, initial_comment=f"[{request_id}] {path.name}")`.
+  - 업로드 ts 도 self_posted_ts 에 기록 (echo 안전망).
+  - 실패 시 stderr 로깅 + 사용자에게 "{path.name} 업로드 실패: {err}" 회신.
+- [x] worker 의 응답 회신 흐름:
+  1. 텍스트 result 회신 (thread_ts).
+  2. exports 가 있으면 `_upload_files` 호출.
+
+### Task 6.5: db_runner.py — xlsx export ✅
+**Files:**
+- Modify: `db_runner.py`
+- Modify: `requirements.txt` (`openpyxl>=3.1.2` 추가)
+
+요구사항:
+- [x] `cmd_run` 에 `--export xlsx --out <path>` 플래그.
+  - `--export` 미지정: 기존 동작 (JSON stdout + rows).
+  - `--export xlsx`: `--out` 필수. PII 마스킹은 그대로 적용한 뒤 xlsx 로 저장. stdout 에는 `{ok, query, params, row_count, duration_ms, columns, exported}` JSON (rows 는 생략하여 응답 비대화 방지).
+- [x] 신규 함수 `_write_xlsx(path, sheet_name, columns, rows)`:
+  - openpyxl Workbook → sheet name = query name (영문 31자 제한, 안전 변환).
+  - 헤더 행: bold.
+  - 셀 값: `_to_excel_cell(value)` — datetime/date 그대로(엑셀이 인식), Decimal → float, bytes → str, None → "".
+  - `path.parent.mkdir(parents=True, exist_ok=True)` 보장.
+- [x] `--out` 경로는 `ROOT/logs/exports/` 하위만 허용 (path traversal 차단). 그 외 경로면 거부 + 에러.
+- [x] 감사 로그(`logs/queries/`) 에 `exported` 필드 추가.
+- [x] `--export` 가 미지원 값일 때 명확한 에러 (argparse choices + 명시 체크).
+
+### Task 6.6: prompt 가드 보강 ✅
+**Files:**
+- Modify: `prompts/runner_prompt.txt`
+- Modify: `CLAUDE.md` (Runtime Rules — 출력 파일 정책 한 줄 추가)
+
+- [x] 출력 파일 안내 (Task 6.3 의 `[출력 파일]` 블록) 를 runner_prompt.txt 에 삽입.
+- [x] CLAUDE.md Runtime Rules 의 "운영 원칙" 에 다음 한 줄 추가:
+  > 8. **파일 첨부는 `logs/exports/<request_id>/` 안에서만**. 그 외 경로 작성 파일은 회신되지 않는다. xlsx 등 DB 결과는 db_runner 의 `--export` 우선.
+
+### Task 6.7: 검증 (Jiny 작업)
+- [ ] watcher 재기동 후 self-DM "ping" → 회신이 thread 로 들어옴 확인.
+- [ ] 같은 thread 에서 "방금 인사한 거 한국어로 다시 해줘" → 이전 컨텍스트 유지된 응답.
+- [ ] thread 외 새 top-level DM → 새 세션으로 시작 (이전 컨텍스트 모름).
+- [ ] `logs/sessions.json` 내용 확인 (thread_ts → session_id 매핑).
+- [ ] 24시간 후 같은 thread → 새 세션으로 시작 (또는 임시로 TTL 짧게 두고 검증).
+- [ ] "trips_recent 최근 60분 엑셀로 뽑아줘" → xlsx 첨부 도착, PII 마스킹 확인, 행 수 일치.
+- [ ] Claude 가 ad-hoc 으로 logs/exports/<rid>/notes.md 작성 → 그것도 첨부됨.
+- [ ] 25MB 초과 / 11개 초과 케이스 안내 메시지 확인.
+- [ ] export dir 외 경로(`/tmp/foo.xlsx`) 작성 시 첨부 X.
+
+### 보안/안정성 체크
+- [ ] xlsx export 결과의 PII 컬럼이 마스킹되어 있다 (db_runner mask_rows 적용 후 write).
+- [ ] `--out` 이 `logs/exports/` 밖이면 거부.
+- [ ] 파일 업로드 ts 가 self_posted_ts 에 기록되어 echo 루프 차단.
+- [ ] sessions.json atomic write — 중간에 종료돼도 깨지지 않음.
+- [ ] resume 시 이전 세션의 도구 권한이 그대로 유효한지 (Claude 측 동작) — Phase 6 검증에서 확인.
+
+---
+
 ## Review (Phase 완료 시 채움)
 
 - Phase 1 완료 일시: _
